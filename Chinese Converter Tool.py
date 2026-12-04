@@ -1,5 +1,5 @@
 #
-# 檔案名稱: Chinese Converter Tool 
+# Chinese Converter Tool
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk, font as tkfont
@@ -8,13 +8,14 @@ import os
 import chardet
 import json
 import threading
-from collections import deque
+from collections import deque, Counter
 import shutil
 import time
 import copy
 import tkinterdnd2 as tkdnd
 import sys
 import re
+import codecs
 
 # 嘗試引入 langdetect，如果失敗則提示使用者安裝
 try:
@@ -26,7 +27,7 @@ except ImportError:
     LANGDETECT_AVAILABLE = False
 
 # 引入 language_manager 模組
-from language_manager import lm
+from language_manager import lm, app_data_path, atomic_write_json
 
 # --- 輔助函式：尋找打包後的資源路徑 ---
 def resource_path(relative_path):
@@ -35,19 +36,18 @@ def resource_path(relative_path):
         # PyInstaller 建立一個暫時資料夾，並將路徑儲存在 _MEIPASS
         base_path = sys._MEIPASS
     except Exception:
-        base_path = os.path.abspath(".")
+        base_path = os.path.dirname(os.path.abspath(__file__))  # 不受啟動位置影響
     return os.path.join(base_path, relative_path)
 
 # --- 常數定義 ---
-CUSTOM_CONVERSIONS_FILE = "custom_conversions.json"
-SETTINGS_FILE = "settings.json"
+# 設定與詞彙檔與程式放在同一個資料夾（無法寫入時才改用 %APPDATA%，見 language_manager.py）
+CUSTOM_CONVERSIONS_FILE = app_data_path("custom_conversions.json")
+SETTINGS_FILE = app_data_path("settings.json")
 CHECK_BOX_CHECKED = "☑"
 CHECK_BOX_UNCHECKED = "☐"
-CHECK_BOX_PARTIAL = "▬"
 WORD_BLUE_DARK = "#2B579A"
 WORD_BLUE_LIGHT = "#A3C7E9"
 WORD_TEXT_DARK = "#333333"
-WORD_TEXT_LIGHT = "#FFFFFF"
 WORD_BG_LIGHT = "#F0F0F0"
 COLOR_CONVERTED = "red"
 COLOR_SKIPPED = "grey"
@@ -62,6 +62,12 @@ PREVIEW_FONT_BASE = (DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PREVIEW)
 PREVIEW_CHAR_LIMIT = 10000
 INITIAL_READ_SIZE_FOR_CHARSET = 1024 * 100
 MAX_UNDO_HISTORY = 20
+LANG_SAMPLE_CHARS = 5000  # langdetect 只取樣前段文字，避免大檔案過慢
+INVALID_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+# chardet 回報的編碼 → 實際使用的編碼（相容性更好的超集）
+ENCODING_MAP = {'ascii': 'utf-8', 'gb2312': 'gb18030', 'gbk': 'gb18030', 'big5': 'cp950'}
+# chardet 信心不足時依序嘗試（utf-16 只在有 BOM 時使用，否則幾乎任何資料都能「解碼成功」）
+FALLBACK_ENCODINGS = ['utf-8', 'gb18030', 'cp950']
 
 # --- 輔助類別與函式 ---
 class CustomCheckbutton(ttk.Frame):
@@ -109,14 +115,16 @@ class CustomCheckbutton(ttk.Frame):
 
 
 def contains_chinese(text):
-    return bool(re.search(r'[\u4e00-\u9fff]', text))
+    return bool(re.search(r'[\u3400-\u4dbf\u4e00-\u9fff]', text))
 
 def is_convertible_chinese(text):
-    if not text or not LANGDETECT_AVAILABLE: return True
-    try:
-        if detect(text) == 'ja': return False
-    except LangDetectException: pass
-    return contains_chinese(text)
+    if not text: return True
+    if not contains_chinese(text): return False
+    if LANGDETECT_AVAILABLE:
+        try:
+            if detect(text[:LANG_SAMPLE_CHARS]) == 'ja': return False
+        except LangDetectException: pass
+    return True
 
 class Tooltip:
     def __init__(self, widget, text_key):
@@ -124,17 +132,25 @@ class Tooltip:
         widget.bind("<Enter>", self.enter); widget.bind("<Leave>", self.leave)
     def enter(self, event=None):
         text = lm.get_string(self.text_key)
-        x, y, _, _ = self.widget.bbox("insert"); x += self.widget.winfo_rootx() + 25; y += self.widget.winfo_rooty() + 25
+        if self.tooltip_window: return
+        x = self.widget.winfo_rootx() + 25; y = self.widget.winfo_rooty() + self.widget.winfo_height() + 5
         self.tooltip_window = tk.Toplevel(self.widget); self.tooltip_window.wm_overrideredirect(True); self.tooltip_window.wm_geometry(f"+{x}+{y}")
         tk.Label(self.tooltip_window, text=text, justify='left', background="#ffffe0", relief='solid', borderwidth=1, font=(DEFAULT_FONT_FAMILY, 10)).pack(ipadx=1)
     def leave(self, event=None):
-        if self.tooltip_window: self.tooltip_window.destroy()
+        if self.tooltip_window: self.tooltip_window.destroy(); self.tooltip_window = None
 
 def center_window(toplevel_window):
-    toplevel_window.update_idletasks(); master = toplevel_window.master;
+    """更穩健的視窗置中函式"""
+    toplevel_window.withdraw()  # 先隱藏視窗，避免閃爍
+    toplevel_window.update_idletasks()  # 強制更新 UI，以取得正確的視窗尺寸
+
+    master = toplevel_window.master
+    # 計算置中位置
     x = master.winfo_x() + (master.winfo_width() - toplevel_window.winfo_width()) // 2
     y = master.winfo_y() + (master.winfo_height() - toplevel_window.winfo_height()) // 2
-    toplevel_window.geometry(f"+{x}+{y}")
+    
+    toplevel_window.geometry(f"+{x}+{y}")  # 設定視窗位置
+    toplevel_window.deiconify()  # 在正確的位置上顯示視窗
 
 class ProgressDialog(tk.Toplevel):
     def __init__(self, parent, title_key, total=100, mode='determinate', min_duration=0):
@@ -157,15 +173,23 @@ class ProgressDialog(tk.Toplevel):
         if self.mode == 'determinate':
              self.pause_btn.pack(side='left', padx=10)
         ttk.Button(btn_frame, text=lm.get_string('cancel_button'), command=self.cancel).pack(side='left', padx=10)
-        self.update_idletasks()
+        
+        # 讓 center_window 自行處理 update_idletasks
         center_window(self)
+
     def update_progress(self, current, filename):
         if self.cancel_event.is_set(): return
         self.progressbar['value'] = current
         self.status_label.config(text=f"{lm.get_string('processing_label')}: {os.path.basename(filename)}")
+
     def toggle_pause(self):
-        if self.pause_event.is_set(): self.pause_event.clear(); self.pause_btn.config(text=lm.get_string('resume_button'))
-        else: self.pause_event.set(); self.pause_btn.config(text=lm.get_string('pause_button'))
+        if self.pause_event.is_set(): # 如果目前是暫停狀態
+            self.pause_event.clear() # 就清除事件，讓背景任務繼續
+            self.pause_btn.config(text=lm.get_string('pause_button')) # 按鈕文字變回「暫停」
+        else: # 如果目前是執行狀態
+            self.pause_event.set() # 就設定事件，讓背景任務暫停
+            self.pause_btn.config(text=lm.get_string('resume_button')) # 按鈕文字變為「繼續」
+
     def cancel(self):
         if messagebox.askyesno(lm.get_string('confirm'), lm.get_string('confirm_cancel_task'), parent=self):
             self.cancel_event.set(); self._destroy_dialog()
@@ -205,63 +229,125 @@ class HelpDialog(tk.Toplevel):
 
         center_window(self)
 
-def convert_text(text, cc_instance, conversion_type, custom_conversions_dict, enable_custom_conversion, cc_s2t, cc_t2s):
+def convert_text(text, cc_instance, conversion_type, custom_conversions_dict, enable_custom_conversion, cc_s2t=None, cc_t2s=None):
+    """轉換文字。發生錯誤時直接拋出例外，由呼叫端記為失敗（不再把錯誤訊息當成內容寫入檔案）
+    自訂詞彙規則一律是「原始詞 → 目標詞」，簡轉繁、繁轉簡都套用；
+    兩邊的詞會先轉成本次輸出的字體，所以使用者輸入繁體或簡體都不影響結果。"""
     if not cc_instance: return text
+    converted_text = cc_instance.convert(text)
+    if enable_custom_conversion and custom_conversions_dict:
+        mapping = {}
+        for src_word, dst_word in custom_conversions_dict.items():
+            src = cc_instance.convert(src_word)
+            if src: mapping[src] = cc_instance.convert(dst_word)
+        # 目標詞自動保護：文章中已經是目標詞的地方保持原樣，避免「老鼠」被「鼠→老鼠」再換成「老老鼠」
+        # （若目標詞本身也是另一條規則的原始詞，以該規則為準）
+        for dst in list(mapping.values()):
+            if dst and dst not in mapping: mapping[dst] = dst
+        if mapping:
+            # 長詞優先、一次掃描完成，避免短詞吃掉長詞或替換結果被下一條規則再次替換
+            pattern = re.compile('|'.join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
+            converted_text = pattern.sub(lambda m: mapping[m.group(0)], converted_text)
+    return converted_text
+
+def _detect_bom(raw):
+    if raw.startswith(codecs.BOM_UTF8): return 'utf-8-sig'
+    if raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE): return 'utf-16'
+    return None
+
+def _can_decode(sample, encoding, truncated):
+    """測試能否嚴格解碼；truncated=True 時允許結尾有被切斷的不完整字元"""
     try:
-        converted_text = cc_instance.convert(text)
-        if enable_custom_conversion and custom_conversions_dict:
-            for simp_key, trad_val in custom_conversions_dict.items():
-                if conversion_type == 's2t': converted_text = converted_text.replace(cc_s2t.convert(simp_key), trad_val)
-                elif conversion_type == 't2s': converted_text = converted_text.replace(cc_t2s.convert(trad_val), simp_key)
-        return converted_text
-    except Exception as e: return f"Conversion error: {e}"
+        codecs.getincrementaldecoder(encoding)(errors='strict').decode(sample, final=not truncated)
+        return True
+    except (UnicodeDecodeError, LookupError):
+        return False
+
+def _text_score(text):
+    """常用字元（ASCII、CJK 基本區、全形標點）所占比例；誤用編碼解出的亂碼比例會明顯較低"""
+    if not text: return 0
+    good = sum(1 for c in text if c.isascii() or 0x4E00 <= ord(c) <= 0x9FFF or 0x3000 <= ord(c) <= 0x303F or 0xFF00 <= ord(c) <= 0xFFEF)
+    return good / len(text)
 
 def read_txt_file_with_encoding_detection(filepath, use_manual_encoding=False, manual_encoding=None):
+    """回傳 (內容, 編碼)；失敗時回傳 (None, 錯誤訊息)。內容保留原始換行符號"""
     try:
-        final_encoding = None
-        with open(filepath, 'rb') as f: initial_bytes = f.read(INITIAL_READ_SIZE_FOR_CHARSET)
-        if use_manual_encoding and manual_encoding: final_encoding = manual_encoding
+        with open(filepath, 'rb') as f: raw = f.read()
+        if use_manual_encoding and manual_encoding:
+            final_encoding = manual_encoding
         else:
-            result = chardet.detect(initial_bytes)
-            if result['encoding'] and result.get('confidence', 0) > 0.8: final_encoding = result['encoding']
-            else:
-                for enc in ['utf-8', 'utf-8-sig', 'gbk', 'gb18030', 'big5', 'cp936']:
-                    try: initial_bytes.decode(enc, errors='strict'); final_encoding = enc; break
-                    except: continue
+            final_encoding = _detect_bom(raw)
+            if not final_encoding:
+                sample = raw[:INITIAL_READ_SIZE_FOR_CHARSET]
+                truncated = len(raw) > len(sample)
+                result = chardet.detect(sample)
+                enc = (result.get('encoding') or '').lower()
+                enc = ENCODING_MAP.get(enc, enc)
+                if enc and result.get('confidence', 0) > 0.8 and _can_decode(sample, enc, truncated):
+                    final_encoding = enc
+                elif _can_decode(sample, 'utf-8', truncated):
+                    final_encoding = 'utf-8'  # UTF-8 嚴格解碼成功時幾乎不會誤判
+                else:
+                    # Big5 與 GB18030 常常都能「解碼成功」，改為比較解碼結果像不像正常中文
+                    candidates = [e for e in dict.fromkeys([enc] + FALLBACK_ENCODINGS) if e and _can_decode(sample, e, truncated)]
+                    if candidates:
+                        final_encoding = max(candidates, key=lambda e: _text_score(sample.decode(e, errors='ignore')[:20000]))
         if not final_encoding: return None, "Cannot identify file encoding"
-        with open(filepath, 'r', encoding=final_encoding, errors='replace') as f: return f.read(), final_encoding
+        try:
+            return raw.decode(final_encoding), final_encoding
+        except UnicodeDecodeError:
+            # 前段判斷的編碼無法解碼整個檔案（例如開頭是純英文），改用整檔重新嘗試
+            if not use_manual_encoding:
+                for enc in FALLBACK_ENCODINGS:
+                    try: return raw.decode(enc), enc
+                    except UnicodeDecodeError: continue
+            return raw.decode(final_encoding, errors='replace'), final_encoding
     except Exception as e: return None, f"Error reading file: {e}"
 
-def process_content_background(app, filepaths, dialog, finish_callback):
-    params = app.get_content_conversion_params()
+def sanitize_filename(name):
+    """移除檔名中不允許的字元，避免寫到其他資料夾或寫入失敗"""
+    name = INVALID_FILENAME_CHARS.sub('_', name).strip().rstrip('.')
+    return name or "untitled"
+
+def _wait_if_paused(dialog):
+    """暫停時等待；暫停中按下取消會立即跳出（原本會永遠卡住）"""
+    while dialog.pause_event.is_set() and not dialog.cancel_event.is_set(): time.sleep(0.1)
+
+def process_content_background(app, params, filepaths, dialog, finish_callback):
+    # params 必須在主執行緒取得後傳入：tkinter 變數不能在子執行緒讀取
     s_count, f_count, results = 0, 0, {}
     first_orig, first_conv = None, None
     try:
         for i, filepath in enumerate(filepaths):
+            _wait_if_paused(dialog)
             if dialog.cancel_event.is_set(): break
-            while dialog.pause_event.is_set(): time.sleep(0.1)
             app.master.after(0, app._responsive_update_progress, dialog, i + 1, filepath)
             try:
                 if not filepath.lower().endswith('.txt'): f_count += 1; results[filepath] = 'skipped_ext'; continue
                 original_content, encoding = read_txt_file_with_encoding_detection(
                     filepath, params['use_manual_encoding'], params['manual_encoding'])
-                if original_content is None: f_count += 1; results[filepath] = 'failed_read'; print(f"Read fail '{os.path.basename(filepath)}': {encoding}"); continue
-                if not is_convertible_chinese(original_content): f_count += 1; results[filepath] = 'skipped_non_chinese'; print(f"Skip non-Chinese: {os.path.basename(filepath)}"); continue
+                if original_content is None: f_count += 1; results[filepath] = 'failed_read'; continue
+                if not is_convertible_chinese(original_content): f_count += 1; results[filepath] = 'skipped_non_chinese'; continue
                 converted_content = convert_text(original_content, params['cc_convert'], params['conversion_type'], params['custom_conversions'], params['enable_custom'], app.cc_s2t, app.cc_t2s)
                 base_name, ext = os.path.splitext(os.path.basename(filepath)); new_base_name = base_name
                 if params['filename_pattern']:
                     try: new_base_name = params['filename_pattern'].format(original_name=base_name, index=i + 1)
-                    except Exception as e: new_base_name = f"{base_name}_naming_error"; print(f"Filename format error: {e}")
-                new_base_name = params['cc_convert'].convert(new_base_name)
+                    except Exception: new_base_name = f"{base_name}_naming_error"
+                new_base_name = sanitize_filename(params['cc_convert'].convert(new_base_name))
                 new_filepath = os.path.join(params['output_folder'], new_base_name + ext)
                 counter = 1
                 while os.path.exists(new_filepath): new_filepath = os.path.join(params['output_folder'], f"{new_base_name}({counter}){ext}"); counter += 1
-                with open(new_filepath, 'w', encoding='utf-8') as f: f.write(converted_content)
+                # newline='' 保留原檔的換行符號
+                with open(new_filepath, 'w', encoding='utf-8', newline='') as f: f.write(converted_content)
                 s_count += 1; results[filepath] = 'converted'
-                if first_orig is None: first_orig, first_conv = original_content, converted_content
-            except Exception as e: f_count += 1; results[filepath] = 'failed_exception'; print(f"Error on '{os.path.basename(filepath)}': {e}")
+                if first_orig is None:
+                    # 只保留預覽需要的長度，避免大檔案塞進文字框造成卡頓
+                    first_orig = original_content[:PREVIEW_CHAR_LIMIT].replace('\r\n', '\n')
+                    first_conv = converted_content[:PREVIEW_CHAR_LIMIT].replace('\r\n', '\n')
+            except Exception: f_count += 1; results[filepath] = 'failed_exception'
     finally:
-        app.master.after(0, finish_callback, s_count, f_count, params['output_folder'], (first_orig, first_conv), dialog.cancel_event.is_set(), results)
+        pending = len(filepaths) - s_count - f_count
+        app.master.after(0, finish_callback, s_count, f_count, pending, params['output_folder'], (first_orig, first_conv), dialog.cancel_event.is_set(), results)
         app.master.after(100, lambda: dialog.close() if dialog.winfo_exists() else None)
 
 def process_filenames_background(app, filepaths, conversion_type, output_folder, operation_type, detect_language, dialog, finish_callback):
@@ -269,13 +355,13 @@ def process_filenames_background(app, filepaths, conversion_type, output_folder,
     s_count, f_count, results = 0, 0, {}
     try:
         for i, old_path in enumerate(filepaths):
+            _wait_if_paused(dialog)
             if dialog.cancel_event.is_set(): break
-            while dialog.pause_event.is_set(): time.sleep(0.1)
             app.master.after(0, app._responsive_update_progress, dialog, i + 1, old_path)
             try:
                 if not os.path.exists(old_path): f_count += 1; results[old_path] = 'failed_not_exist'; continue
                 filename = os.path.basename(old_path); base_name, ext = os.path.splitext(filename)
-                if detect_language and not is_convertible_chinese(base_name): f_count += 1; results[old_path] = 'skipped_non_chinese'; print(f"Skip non-Chinese filename: {filename}"); continue
+                if detect_language and not is_convertible_chinese(base_name): f_count += 1; results[old_path] = 'skipped_non_chinese'; continue
                 new_base_name = cc.convert(base_name)
                 if new_base_name + ext == filename: f_count += 1; results[old_path] = 'skipped_unchanged'; continue
                 new_path = os.path.join(output_folder, new_base_name + ext)
@@ -284,20 +370,28 @@ def process_filenames_background(app, filepaths, conversion_type, output_folder,
                 if operation_type == 'move': shutil.move(old_path, new_path)
                 elif operation_type == 'copy': shutil.copy2(old_path, new_path)
                 s_count += 1; results[old_path] = {'status': 'converted', 'new_path': new_path}
-            except Exception as e: f_count += 1; results[old_path] = 'failed_exception'; print(f"Error on file '{os.path.basename(old_path)}': {e}")
+            except Exception: f_count += 1; results[old_path] = 'failed_exception'
     finally:
-        app.master.after(0, finish_callback, s_count, f_count, output_folder, dialog.cancel_event.is_set(), operation_type, results)
+        pending = len(filepaths) - s_count - f_count
+        app.master.after(0, finish_callback, s_count, f_count, pending, output_folder, dialog.cancel_event.is_set(), operation_type, results)
         app.master.after(100, lambda: dialog.close() if dialog.winfo_exists() else None)
 
 def load_custom_conversions(parent_window):
     if not os.path.exists(CUSTOM_CONVERSIONS_FILE): return {}
     try:
-        with open(CUSTOM_CONVERSIONS_FILE, 'r', encoding='utf-8') as f: return json.load(f)
-    except Exception as e: messagebox.showwarning(lm.get_string("error"), f"{lm.get_string('load_vocab_error')}: {e}", parent=parent_window); return {}
+        with open(CUSTOM_CONVERSIONS_FILE, 'r', encoding='utf-8') as f: data = json.load(f)
+        if not isinstance(data, dict): raise ValueError("invalid format")
+        return {str(k): str(v) for k, v in data.items()}
+    except Exception as e:
+        # 讀取失敗時先備份原檔，避免關閉程式時被空白詞彙庫覆蓋
+        backup = f"{CUSTOM_CONVERSIONS_FILE}.{time.strftime('%Y%m%d%H%M%S')}.bak"
+        try: shutil.copy2(CUSTOM_CONVERSIONS_FILE, backup)
+        except OSError: backup = ""
+        messagebox.showwarning(lm.get_string("error"), lm.get_string('load_vocab_error', e=e) + (f"\n{backup}" if backup else ""), parent=parent_window)
+        return {}
 def save_custom_conversions(conversions_dict, parent_window):
-    try:
-        with open(CUSTOM_CONVERSIONS_FILE, 'w', encoding='utf-8') as f: json.dump(conversions_dict, f, ensure_ascii=False, indent=4)
-    except Exception as e: messagebox.showerror(lm.get_string("error"), f"{lm.get_string('save_vocab_error')}: {e}", parent=parent_window)
+    try: atomic_write_json(CUSTOM_CONVERSIONS_FILE, conversions_dict)
+    except Exception as e: messagebox.showerror(lm.get_string("error"), lm.get_string('save_vocab_error', e=e), parent=parent_window)
 
 class CustomConversionsManager(tk.Toplevel):
     def __init__(self, master, current_conversions, update_callback):
@@ -315,7 +409,7 @@ class CustomConversionsManager(tk.Toplevel):
         self.treeview = ttk.Treeview(list_frame, columns=("checked_status", "rule"), show="headings", style='CustomManager.Treeview')
         self.treeview.heading("checked_status", text="☐", anchor='center', command=self.toggle_all_checkboxes)
         self.treeview.heading("rule", text=lm.get_string('conversion_rule_header'), anchor='w'); self.treeview.column("checked_status", width=50, anchor='center', stretch=False); self.treeview.column("rule", width=500, anchor='w')
-        self.treeview.pack(side='left', fill='both', expand=True); scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.treeview.yview); scrollbar.pack(side='right', fill='y'); self.treeview.config(yscrollcommand=scrollbar.set); self.treeview.bind("<Button-1>", self.on_treeview_click)
+        self.treeview.pack(side='left', fill='both', expand=True); scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.treeview.yview); scrollbar.pack(side='right', fill='y'); self.treeview.config(yscrollcommand=scrollbar.set); self.treeview.bind("<Button-1>", self.on_treeview_click); self.treeview.bind("<Double-1>", self.on_treeview_double_click)
         
         bottom_frame = tk.Frame(self, padx=10, pady=5, bg=WORD_BG_LIGHT); bottom_frame.pack(fill='x')
         
@@ -331,11 +425,22 @@ class CustomConversionsManager(tk.Toplevel):
         Tooltip(export_btn, "export_vocab_tooltip") 
 
         del_btn = ttk.Button(bottom_frame, text="-", command=self.delete_checked_conversions, style='Accent.TButton', width=3); del_btn.pack(side='right'); Tooltip(del_btn, "delete_vocab_tooltip")
+        swap_btn = ttk.Button(bottom_frame, text="⇄", command=self.swap_checked_conversions, width=3); swap_btn.pack(side='right', padx=(0, 5)); Tooltip(swap_btn, "swap_vocab_tooltip")
+        edit_btn = ttk.Button(bottom_frame, text="✎", command=self.edit_selected_conversion, width=3); edit_btn.pack(side='right', padx=(0, 5)); Tooltip(edit_btn, "edit_vocab_tooltip")
         
         self.load_conversions_to_treeview(); self.protocol("WM_DELETE_WINDOW", self.on_closing)
         center_window(self)
         
-    def load_conversions_to_treeview(self): self.treeview.delete(*self.treeview.get_children()); [self.treeview.insert("", "end", iid=item['key'], values=("☑" if item["checked"] else "☐", f"{item['key']} -> {item['val']}")) for item in self.display_data]; self.update_header_checkbox()
+    def load_conversions_to_treeview(self): self.treeview.delete(*self.treeview.get_children()); [self.treeview.insert("", "end", iid=item['key'], values=("☑" if item["checked"] else "☐", self._rule_display_text(item))) for item in self.display_data]; self.update_header_checkbox()
+    @staticmethod
+    def _rule_display_text(item):
+        """原始詞與目標詞相同的規則是保護詞，清單中特別標示"""
+        if item['key'] == item['val']: return f"{item['key']}  ［{lm.get_string('protected_word_label')}］"
+        return f"{item['key']} -> {item['val']}"
+    def _confirm_single_char_rule(self, original, target, parent):
+        """單字規則會影響所有含有該字的詞，新增或修改前先提醒（保護詞不提醒）"""
+        if len(original) != 1 or original == target: return True
+        return messagebox.askyesno(lm.get_string('confirm'), lm.get_string('vocab_single_char_warning', char=original), parent=parent)
     def update_header_checkbox(self):
         if not self.display_data: self.treeview.heading("checked_status", text="☐"); return
         states = [item["checked"] for item in self.display_data]
@@ -349,6 +454,7 @@ class CustomConversionsManager(tk.Toplevel):
     def add_conversion(self):
         original, target = self.original_entry.get().strip(), self.target_entry.get().strip()
         if not original or not target: messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_empty_error'), parent=self); return
+        if not self._confirm_single_char_rule(original, target, self): return
         if any(item['key'] == original for item in self.display_data):
             if messagebox.askyesno(lm.get_string('confirm'), lm.get_string('vocab_overwrite_confirm', original=original, target=target), parent=self): [item.update({"val": target}) for item in self.display_data if item['key'] == original]
         else: self.display_data.append({'key': original, 'val': target, 'checked': False}); messagebox.showinfo(lm.get_string('success'), lm.get_string('vocab_add_success', original=original, target=target), parent=self)
@@ -356,6 +462,51 @@ class CustomConversionsManager(tk.Toplevel):
     def delete_checked_conversions(self):
         if not any(item['checked'] for item in self.display_data): messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_delete_no_selection'), parent=self); return
         if messagebox.askyesno(lm.get_string('confirm'), lm.get_string('vocab_delete_confirm'), parent=self): self.display_data = [item for item in self.display_data if not item['checked']]; self.load_conversions_to_treeview(); messagebox.showinfo(lm.get_string('success'), lm.get_string('vocab_delete_success'), parent=self)
+    def on_treeview_double_click(self, event):
+        """雙擊規則（勾選框以外的欄位）直接編輯"""
+        if self.treeview.identify_region(event.x, event.y) != "cell" or self.treeview.identify_column(event.x) == "#1": return
+        if item_id := self.treeview.identify_row(event.y):
+            if item := next((i for i in self.display_data if i['key'] == item_id), None): self.edit_rule_dialog(item)
+    def edit_selected_conversion(self):
+        sel = self.treeview.selection()
+        item = next((i for i in self.display_data if sel and i['key'] == sel[0]), None)
+        if not item: messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_edit_no_selection'), parent=self); return
+        self.edit_rule_dialog(item)
+    def edit_rule_dialog(self, item):
+        """編輯既有規則的原始詞與目標詞；保留原本的位置與勾選狀態"""
+        dialog = tk.Toplevel(self); dialog.title(lm.get_string("vocab_edit_title")); dialog.transient(self); dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=20); frame.pack(expand=True, fill='both')
+        orig_var, target_var = tk.StringVar(value=item['key']), tk.StringVar(value=item['val'])
+        ttk.Label(frame, text=f"{lm.get_string('original_word')}:").grid(row=0, column=0, sticky='w', pady=5, padx=(0, 10))
+        orig_entry = ttk.Entry(frame, textvariable=orig_var, width=30, font=DEFAULT_FONT); orig_entry.grid(row=0, column=1, pady=5)
+        ttk.Label(frame, text=f"{lm.get_string('target_word')}:").grid(row=1, column=0, sticky='w', pady=5, padx=(0, 10))
+        ttk.Entry(frame, textvariable=target_var, width=30, font=DEFAULT_FONT).grid(row=1, column=1, pady=5)
+        def save(*_):
+            new_key, new_val = orig_var.get().strip(), target_var.get().strip()
+            if not new_key or not new_val: messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_empty_error'), parent=dialog); return
+            if (new_key, new_val) != (item['key'], item['val']) and not self._confirm_single_char_rule(new_key, new_val, dialog): return
+            if new_key != item['key'] and any(i['key'] == new_key for i in self.display_data):
+                messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_edit_duplicate', key=new_key), parent=dialog); return
+            item['key'], item['val'] = new_key, new_val
+            dialog.destroy(); self.load_conversions_to_treeview(); self.treeview.selection_set(new_key); self.treeview.see(new_key)
+        btn_frame = ttk.Frame(frame); btn_frame.grid(row=2, column=0, columnspan=2, pady=(15, 0))
+        ttk.Button(btn_frame, text=lm.get_string("save_button"), command=save, style='Accent.TButton').pack(side='left', padx=5)
+        ttk.Button(btn_frame, text=lm.get_string("cancel_button"), command=dialog.destroy).pack(side='left', padx=5)
+        dialog.bind("<Return>", save); dialog.bind("<Escape>", lambda e: dialog.destroy())
+        center_window(dialog); orig_entry.focus_set(); orig_entry.select_range(0, tk.END)
+        self.wait_window(dialog)
+    def swap_checked_conversions(self):
+        """把勾選規則的原始詞與目標詞對調（全選後按下即全部調轉）"""
+        checked = [item for item in self.display_data if item['checked']]
+        if not checked: messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_swap_no_selection'), parent=self); return
+        # 調轉後若原始詞重複，整批不執行，避免規則互相覆蓋
+        result_keys = [item['val'] if item['checked'] else item['key'] for item in self.display_data]
+        counts = Counter(result_keys)
+        if dup := sorted(k for k, c in counts.items() if c > 1):
+            messagebox.showwarning(lm.get_string('warning'), lm.get_string('vocab_swap_conflict', items="、".join(dup)), parent=self); return
+        for item in checked: item['key'], item['val'] = item['val'], item['key']
+        self.load_conversions_to_treeview()
+        messagebox.showinfo(lm.get_string('success'), lm.get_string('vocab_swap_success', count=len(checked)), parent=self)
     def on_closing(self): self.update_callback({item['key']: item['val'] for item in self.display_data}); self.destroy()
 
     def export_conversions(self):
@@ -494,10 +645,10 @@ class ConverterApp:
         
         try:
             icon_path = resource_path('Converter.ico')
-            photo = tk.PhotoImage(file=icon_path)
-            self.master.iconphoto(True, photo)
+            if os.path.exists(icon_path):
+                self.master.iconbitmap(icon_path)
         except tk.TclError:
-            print("提示：找不到 'Converter.ico' 圖示檔案或格式不支援，將使用預設圖示。")
+            pass
 
         self.master.geometry("1400x900")
         if not LANGDETECT_AVAILABLE:
@@ -523,7 +674,6 @@ class ConverterApp:
     def _responsive_update_progress(self, dialog, current, filename):
         if dialog.winfo_exists():
             dialog.update_progress(current, filename)
-            self.master.update()
 
     def on_closing(self):
         self.save_settings()
@@ -600,7 +750,7 @@ class ConverterApp:
             else: btn.config(text=lm.get_string(key))
         for cb in [self.ct_enable_custom_cb, self.ct_manual_encoding_cb, self.ct_custom_filename_cb, self.fn_enable_lang_detect_cb]: cb.update_language()
         self.fn_treeview.heading("original", text=lm.get_string("treeview_header_original")); self.fn_treeview.heading("preview", text=lm.get_string("treeview_header_preview"))
-        Tooltip(self.help_button, "help_button_tooltip"); self.ct_update_file_count(); self.fn_update_file_count()
+        self.ct_update_file_count(); self.fn_update_file_count()
 
     def load_settings(self):
         try:
@@ -631,9 +781,8 @@ class ConverterApp:
         if hasattr(self, 'main_pane') and self.main_pane.winfo_exists():
             settings["ct_sash_pos"] = self.main_pane.sashpos(0)
         
-        try:
-            with open(SETTINGS_FILE, 'w', encoding='utf-8') as f: json.dump(settings, f, indent=4)
-        except Exception as e: print(f"Error saving settings: {e}")
+        try: atomic_write_json(SETTINGS_FILE, settings)
+        except Exception: pass
 
     def create_content_converter_tab(self):
         self.ct_file_data = {}
@@ -643,12 +792,12 @@ class ConverterApp:
         self.ct_output_folder = tk.StringVar()
         self.ct_use_manual_encoding = tk.BooleanVar(value=False)
         self.ct_manual_encoding = tk.StringVar(value="utf-8")
-        self.ct_encoding_options = ['utf-8', 'utf-8-sig', 'gbk', 'gb18030', 'big5', 'cp936']
+        self.ct_encoding_options = ['utf-8', 'utf-8-sig', 'utf-16', 'utf-16-le', 'utf-16-be', 'gbk', 'gb18030', 'big5', 'cp936']
         self.ct_enable_custom_filename = tk.BooleanVar(value=False)
         self.ct_filename_pattern = tk.StringVar(value="{original_name}")
         self.ct_font_size = tk.IntVar(value=DEFAULT_FONT_SIZE_PREVIEW)
         self.ct_custom_conversions = load_custom_conversions(self.master)
-        self.ct_file_count_var = tk.StringVar(value="共 0 個檔案")
+        self.ct_file_count_var = tk.StringVar(value="")
 
         self.main_pane = ttk.PanedWindow(self.content_tab, orient='horizontal')
         self.main_pane.pack(fill='both', expand=True)
@@ -743,7 +892,7 @@ class ConverterApp:
         self.fn_output_folder = tk.StringVar()
         self.fn_operation_type = tk.StringVar(value='copy')
         self.fn_enable_lang_detect = tk.BooleanVar(value=True)
-        self.fn_file_count_var = tk.StringVar(value="共 0 個檔案")
+        self.fn_file_count_var = tk.StringVar(value="")
         
         top_frame = ttk.Frame(self.filename_tab); top_frame.pack(fill='x', pady=(0, 10))
         middle_frame = ttk.Frame(self.filename_tab); middle_frame.pack(fill='both', expand=True)
@@ -808,11 +957,11 @@ class ConverterApp:
 
     def get_content_conversion_params(self):
         return {'conversion_type': self.ct_conversion_type.get(), 'cc_convert': self.cc_s2t if self.ct_conversion_type.get() == 's2t' else self.cc_t2s,
-                'custom_conversions': self.ct_custom_conversions, 'enable_custom': self.ct_enable_custom.get(), 'output_folder': self.ct_output_folder.get(),
+                'custom_conversions': dict(self.ct_custom_conversions), 'enable_custom': self.ct_enable_custom.get(), 'output_folder': self.ct_output_folder.get(),
                 'use_manual_encoding': self.ct_use_manual_encoding.get(), 'manual_encoding': self.ct_manual_encoding.get(),
                 'filename_pattern': self.ct_filename_pattern.get() if self.ct_enable_custom_filename.get() else ""}
 
-    def ct_update_file_count(self): self.ct_file_count_var.set(f"共 {len(self.ct_file_data)} 個檔案")
+    def ct_update_file_count(self): self.ct_file_count_var.set(lm.get_string("file_count", count=len(self.ct_file_data)))
     def ct_select_files(self):
         if files := filedialog.askopenfilenames(title=lm.get_string("import_files"), filetypes=[("Text files", "*.txt")], parent=self.master, initialdir=self.last_import_path):
             self.last_import_path = os.path.dirname(files[0]); self.ct_add_files_to_list(list(files))
@@ -822,7 +971,7 @@ class ConverterApp:
     def ct_add_files_to_list(self, filepaths):
         if not filepaths: return
         self.ct_save_undo_state(); added = False
-        for fpath in filepaths:
+        for fpath in map(os.path.normpath, filepaths):
             if fpath not in self.ct_file_data: self.ct_file_data[fpath] = {"checked": True, "status": "none"}; added = True
         if added: self.ct_update_treeview(); self._ct_adjust_filename_column_width()
         elif filepaths: messagebox.showinfo(lm.get_string("info"), lm.get_string("all_files_in_list"), parent=self.master)
@@ -846,14 +995,14 @@ class ConverterApp:
     def ct_clear_list(self):
         if not self.ct_file_data: return
         if messagebox.askyesno(lm.get_string("confirm"), lm.get_string("confirm_clear_list"), parent=self.master):
-            self.ct_save_undo_state(); self.ct_file_data.clear(); self.ct_update_treeview(); self.ct_clear_preview(); self.ct_update_file_count(); self._ct_adjust_filename_column_width()
+            self.ct_save_undo_state(); self.ct_file_data.clear(); self.ct_update_treeview(); self.ct_selected_path = None; self.ct_clear_preview(); self.ct_update_file_count(); self._ct_adjust_filename_column_width()
 
     def ct_remove_unchecked(self):
         if not (unchecked_items := [fp for fp, d in self.ct_file_data.items() if not d["checked"]]):
             messagebox.showinfo(lm.get_string("info"), lm.get_string("no_files_for_action", scope=lm.get_string("scope_unchecked_files"), action=lm.get_string("action_remove")), parent=self.master); return
         if messagebox.askyesno(lm.get_string("confirm"), lm.get_string("confirm_remove_unchecked_files", count=len(unchecked_items)), parent=self.master):
             self.ct_save_undo_state(); self.ct_file_data = {fp: d for fp, d in self.ct_file_data.items() if d["checked"]}
-            self.ct_update_treeview(); self.ct_clear_preview(); self.ct_update_file_count(); self._ct_adjust_filename_column_width()
+            self.ct_update_treeview(); self.ct_selected_path = None; self.ct_clear_preview(); self.ct_update_file_count(); self._ct_adjust_filename_column_width()
 
     def ct_delete_selected_items(self, event=None):
         if not (selected_items := self.ct_treeview.selection()): return
@@ -861,7 +1010,7 @@ class ConverterApp:
             self.ct_save_undo_state()
             for item_id in selected_items:
                 if item_id in self.ct_file_data: del self.ct_file_data[item_id]
-            self.ct_update_treeview(); self.ct_clear_preview(); self.ct_update_file_count()
+            self.ct_update_treeview(); self.ct_selected_path = None; self.ct_clear_preview(); self.ct_update_file_count()
 
     def ct_uncheck_selected(self):
         if not (selected_items := self.ct_treeview.selection()): messagebox.showinfo(lm.get_string("info"), lm.get_string("no_selection_to_uncheck"), parent=self.master); return
@@ -891,24 +1040,29 @@ class ConverterApp:
         if (sel := self.ct_treeview.selection()) and (full_path := sel[0]) and self.ct_selected_path != full_path:
             self.ct_selected_path = full_path; self.ct_start_preview_thread(full_path)
     
-    # --- MODIFICATION START ---
-    # 【修改】修正預覽區的文字顯示問題
     def ct_start_preview_thread(self, full_path):
         self.ct_clear_preview()
         self.ct_original_encoding_label.config(text=f"{lm.get_string('preview_original_label')} ({lm.get_string('processing_label_short')})...")
         self.ct_update_preview_text(self.ct_original_text, lm.get_string("processing_label_short"))
-        threading.Thread(target=self.ct_run_preview_in_background, args=(full_path,), daemon=True).start()
+        params = self.get_content_conversion_params()  # 在主執行緒取得參數
+        threading.Thread(target=self.ct_run_preview_in_background, args=(full_path, params), daemon=True).start()
     
-    def ct_run_preview_in_background(self, full_path):
-        original_content, detected_encoding = read_txt_file_with_encoding_detection(full_path, self.ct_use_manual_encoding.get(), self.ct_manual_encoding.get())
-        preview_orig, preview_conv, final_err = "", "", detected_encoding
-        if original_content is not None:
-            if is_convertible_chinese(original_content):
-                params = self.get_content_conversion_params()
-                converted_content = convert_text(original_content, params['cc_convert'], params['conversion_type'], params['custom_conversions'], params['enable_custom'], self.cc_s2t, self.cc_t2s)
-            else: converted_content = original_content
-            def truncate(text): return text[:PREVIEW_CHAR_LIMIT] + f"\n\n--- ({lm.get_string('preview_truncated_msg', limit=PREVIEW_CHAR_LIMIT)}) ---" if len(text) > PREVIEW_CHAR_LIMIT else text
-            preview_orig, preview_conv, final_err = truncate(original_content), truncate(converted_content), None
+    def ct_run_preview_in_background(self, full_path, params):
+        preview_orig, preview_conv, final_err, detected_encoding = "", "", None, None
+        try:
+            original_content, detected_encoding = read_txt_file_with_encoding_detection(full_path, params['use_manual_encoding'], params['manual_encoding'])
+            if original_content is None:
+                final_err = detected_encoding
+            else:
+                # 只轉換預覽需要的前段文字
+                head = original_content[:PREVIEW_CHAR_LIMIT].replace('\r\n', '\n')
+                if is_convertible_chinese(original_content):
+                    converted_head = convert_text(head, params['cc_convert'], params['conversion_type'], params['custom_conversions'], params['enable_custom'], self.cc_s2t, self.cc_t2s)
+                else: converted_head = head
+                note = f"\n\n--- ({lm.get_string('preview_truncated_msg', limit=PREVIEW_CHAR_LIMIT)}) ---" if len(original_content) > PREVIEW_CHAR_LIMIT else ""
+                preview_orig, preview_conv = head + note, converted_head + note
+        except Exception as e:
+            final_err = str(e)
         self.master.after(0, self.ct_update_preview_ui, full_path, preview_orig, preview_conv, detected_encoding, final_err)
     
     def ct_update_preview_ui(self, full_path, preview_original, preview_converted, detected_encoding, error_msg):
@@ -919,7 +1073,6 @@ class ConverterApp:
         else:
             self.ct_original_encoding_label.config(text=f"{lm.get_string('preview_original_label')} ({lm.get_string('encoding_label')}: {detected_encoding})")
             self.ct_update_preview_text(self.ct_original_text, preview_original); self.ct_update_preview_text(self.ct_converted_text, preview_converted)
-    # --- MODIFICATION END ---
             
     def ct_update_preview_text(self, text_widget, content):
         text_widget.config(state='normal'); text_widget.delete('1.0', tk.END); text_widget.insert('1.0', content or ""); text_widget.config(state='disabled')
@@ -934,9 +1087,9 @@ class ConverterApp:
             if path in self.ct_file_data: self.ct_file_data[path]['status'] = 'none'
         self.ct_update_treeview()
         progress_dialog = ProgressDialog(self.master, "tab_file_conversion", len(filepaths))
-        threading.Thread(target=process_content_background, args=(self, filepaths, progress_dialog, self.ct_finish_conversion), daemon=True).start()
-    def ct_finish_conversion(self, success, fail, out_folder, preview_data, was_cancelled, results):
-        msg = lm.get_string("task_cancelled_msg", success=success, fail=fail) if was_cancelled else lm.get_string("task_complete_msg", success=success, fail=fail, folder=out_folder)
+        threading.Thread(target=process_content_background, args=(self, self.get_content_conversion_params(), filepaths, progress_dialog, self.ct_finish_conversion), daemon=True).start()
+    def ct_finish_conversion(self, success, fail, pending, out_folder, preview_data, was_cancelled, results):
+        msg = lm.get_string("task_cancelled_msg", success=success, fail=fail, pending=pending) if was_cancelled else lm.get_string("task_complete_msg", success=success, fail=fail, folder=out_folder)
         title = lm.get_string("task_cancelled") if was_cancelled else lm.get_string("task_complete")
         messagebox.showinfo(title, msg, parent=self.master)
         for path, status in results.items():
@@ -963,14 +1116,14 @@ class ConverterApp:
     def ct_open_custom_conversions_manager(self): CustomConversionsManager(self.master, self.ct_custom_conversions, self.ct_update_custom_conversions)
     def ct_update_custom_conversions(self, new_dict): self.ct_custom_conversions = new_dict; save_custom_conversions(new_dict, self.master); self.ct_trigger_preview_refresh()
     def ct_trigger_preview_refresh(self, *args):
-        if self.ct_selected_path: self.ct_start_preview_thread(self.ct_selected_path)
+        if self.ct_selected_path and self.ct_selected_path in self.ct_file_data: self.ct_start_preview_thread(self.ct_selected_path)
     def ct_toggle_manual_encoding_option(self, *args): self.ct_encoding_combobox.config(state='readonly' if self.ct_use_manual_encoding.get() else 'disabled'); self.ct_trigger_preview_refresh()
     def ct_toggle_custom_filename_entry(self, *args):
         state = 'normal' if self.ct_enable_custom_filename.get() else 'disabled'
         self.ct_filename_entry.config(state=state)
         if state == 'normal' and not self.ct_filename_pattern.get(): self.ct_filename_pattern.set("{original_name}")
             
-    def fn_update_file_count(self): self.fn_file_count_var.set(f"共 {len(self.fn_file_data)} 個檔案")
+    def fn_update_file_count(self): self.fn_file_count_var.set(lm.get_string("file_count", count=len(self.fn_file_data)))
     def fn_select_files(self): 
         if files := filedialog.askopenfilenames(title=lm.get_string("import_files"), parent=self.master, initialdir=self.last_import_path):
             self.last_import_path = os.path.dirname(files[0]); self.fn_add_files_to_list(list(files))
@@ -982,7 +1135,7 @@ class ConverterApp:
     def fn_add_files_to_list(self, filepaths):
         if not filepaths: return
         self.fn_save_undo_state(); added = False
-        for fpath in filepaths:
+        for fpath in map(os.path.normpath, filepaths):
             if fpath not in self.fn_file_data: self.fn_file_data[fpath] = {"checked": True, "status": "none"}; added = True
         if added: self.fn_update_rename_preview(); self._fn_adjust_filename_columns_width()
         elif filepaths: messagebox.showinfo(lm.get_string("info"), lm.get_string("all_files_in_list"), parent=self.master)
@@ -1004,11 +1157,11 @@ class ConverterApp:
             basename = os.path.basename(path)
             
             if os.path.isdir(path):
-                display_name = f"[資料夾] {basename}"
+                display_name = f"[{lm.get_string('tag_folder')}] {basename}"
             else:
                 name, ext = os.path.splitext(basename)
                 file_ext = ext.replace('.', '').lower()
-                display_name = f"[{file_ext}] {basename}" if file_ext else f"[檔案] {basename}"
+                display_name = f"[{file_ext}] {basename}" if file_ext else f"[{lm.get_string('tag_file')}] {basename}"
             max_orig_width = max(max_orig_width, font.measure(display_name))
             
             name_to_convert, ext = os.path.splitext(basename)
@@ -1031,11 +1184,11 @@ class ConverterApp:
             display_name = ""
             if os.path.isdir(path):
                 name, ext = basename, ""
-                display_name = f"[資料夾] {basename}"
+                display_name = f"[{lm.get_string('tag_folder')}] {basename}"
             else:
                 name, ext = os.path.splitext(basename)
                 file_ext = ext.replace('.', '').lower()
-                display_name = f"[{file_ext}] {basename}" if file_ext else f"[檔案] {basename}"
+                display_name = f"[{file_ext}] {basename}" if file_ext else f"[{lm.get_string('tag_file')}] {basename}"
                 
             checkbox = "☑" if data["checked"] else "☐"; tags, status = (), data.get("status", "none")
             is_convertible = True
@@ -1104,10 +1257,10 @@ class ConverterApp:
         threading.Thread(target=process_filenames_background, args=(self, filepaths, self.fn_conversion_type.get(), output_folder, operation_type, detect_language, progress_dialog, self.fn_finish_process), daemon=True).start()
     def fn_start_checked_rename_process(self): self.fn_start_rename_process([fp for fp, d in self.fn_file_data.items() if d["checked"]])
     def fn_start_all_rename_process(self): self.fn_start_rename_process(list(self.fn_file_data.keys()))
-    def fn_finish_process(self, success, fail, out_folder, was_cancelled, operation_type, results):
+    def fn_finish_process(self, success, fail, pending, out_folder, was_cancelled, operation_type, results):
         action_msg_key = 'action_moved' if operation_type == 'move' else 'action_copied'
         title = lm.get_string("task_cancelled") if was_cancelled else lm.get_string("task_complete")
-        msg = lm.get_string("task_cancelled_msg", success=success, fail=fail) if was_cancelled else lm.get_string("task_complete_msg_rename", action=lm.get_string(action_msg_key), success=success, fail=fail, folder=out_folder)
+        msg = lm.get_string("task_cancelled_msg", success=success, fail=fail, pending=pending) if was_cancelled else lm.get_string("task_complete_msg_rename", action=lm.get_string(action_msg_key), success=success, fail=fail, folder=out_folder)
         messagebox.showinfo(title, msg, parent=self.master)
         self.fn_save_undo_state(); temp_data = {}
         for old_path, result in results.items():
@@ -1128,10 +1281,10 @@ class ConverterApp:
         if not self.fn_undo_stack: messagebox.showinfo(lm.get_string("undo"), lm.get_string("nothing_to_undo"), parent=self.master); return
         self.fn_file_data = self.fn_undo_stack.pop(); self.fn_update_rename_preview(); self.fn_update_file_count()
         
-    def cl_save_undo_state(self): self.cl_undo_stack.append((self.cl_input_text.get("1.0", tk.END), self.cl_output_text.get("1.0", tk.END)))
+    def cl_save_undo_state(self): self.cl_undo_stack.append((self.cl_input_text.get("1.0", "end-1c"), self.cl_output_text.get("1.0", "end-1c")))
     def cl_start_conversion(self, direction):
-        self.cl_save_undo_state()
         if not (input_text := self.cl_input_text.get("1.0", tk.END).strip()): return
+        self.cl_save_undo_state()
         cc_instance = self.cc_s2t if direction == 's2t' else self.cc_t2s
         progress_dialog = ProgressDialog(self.master, "processing_label", mode='indeterminate', min_duration=0.4)
         threading.Thread(target=self.cl_run_conversion_in_background, args=(input_text, cc_instance, progress_dialog), daemon=True).start()
@@ -1164,7 +1317,7 @@ if __name__ == "__main__":
     try:
         s = ttk.Style(root)
         if 'clam' in s.theme_names(): s.theme_use("clam")
-    except tk.TclError: print("無法使用 'clam' 主題，將使用預設主题。")
+    except tk.TclError: pass
     app = ConverterApp(root)
     root.state('zoomed')
     root.mainloop()
