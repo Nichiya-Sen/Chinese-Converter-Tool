@@ -20,7 +20,9 @@ Chinese Converter Tool(For windows 10 or 11)
 
 2025/10/12更新：新增詞彙轉換備份功能，可將輸入的轉換詞彙匯出為txt檔案備份，也支援直接更新備份檔匯入程式。
 
-2025/10/25更新：新增支援utf-16編碼
+2025/10/25更新：新增支援utf-16編碼。
+
+2026/12/4更新：修復bug，新增詞彙轉換保護功能。
 
 A simple tool for quick conversion between Traditional and Simplified Chinese. The interface supports four languages: Traditional Chinese, Simplified Chinese, Japanese, and English.
 
@@ -42,6 +44,8 @@ This program uses the OpenCC library.
 
 2025/10/25 Update: Added support for UTF-16 encoding.
 
+2026/12/4 Update: Fixed bugs and added a protection feature for vocabulary conversion.
+
 手軽に繁体字と簡体字の相互変換ができるシンプルなツールです。インターフェースは繁体字、簡体字、日本語、英語の4言語に対応しています。
 
 使用方法はプログラム内の「？」アイコンを、言語の切り替えは「⚙」アイコンをクリックしてください。
@@ -57,6 +61,8 @@ TXTファイル変換：特定の単語置換機能に対応し、TXTファイ�
 2025/10/12 更新：語彙変換のバックアップ機能を追加しました。入力した変換語彙をtxtファイルとしてエクスポートしてバックアップでき、また、バックアップファイルを直接編集してからプログラムにインポートすることも可能です。
 
 2025/10/25 更新：UTF-16エンコーディングのサポートを追加しました。
+
+2026/12/4 アップデート：バグを修正し、語彙変換の保護機能を追加しました。
 
 ご注意：本ツールの「TXTファイル変換」および「ファイル名変換」タブでは、インポートされたファイルやテキストの内容がチェックされます。日本語の文字が含まれる部分はスキップされる仕様ですが、稀に繁体字または簡体字として認識されることがありますので、ユーザー自身でのご確認をお願いします。
 
